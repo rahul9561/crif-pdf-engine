@@ -165,6 +165,18 @@ class TestPrimarySummaryFallback:
         assert primary.sanctioned_amount == Decimal("222222.0")
         assert primary.disbursed_amount == Decimal("333333")
 
+    @pytest.mark.parametrize(
+        "reported, expected",
+        [("", "33000"), (None, "33000"), ("0", "33000"), ("58,807", "58807")],
+    )
+    def test_total_overdue_computed_only_when_not_reported(self, reported, expected):
+        tradelines = copy.deepcopy(SOHAN_TRADELINES)
+        for tradeline, overdue in zip(tradelines, ["12,500", "", None, "20,500"]):
+            tradeline["OVERDUE-AMT"] = overdue
+        summary = dict(ZERO_SUMMARY, **{"TOTAL-AMT-OVERDUE": reported})
+        primary = parse_credit_report(_b2c_payload(summary, tradelines)).account_summary.primary
+        assert primary.total_amt_overdue == Decimal(expected)
+
     def test_closed_accounts_excluded(self):
         closed_only = [t for t in SOHAN_TRADELINES if t["ACCOUNT-STATUS"] == "Closed"]
         totals = CrifParser._active_tradeline_totals(closed_only)
@@ -174,7 +186,7 @@ class TestPrimarySummaryFallback:
             "disbursed_amount": Decimal(0),
         }
 
-    def test_secondary_summary_left_as_reported(self, sohan_summary):
+    def test_secondary_summary_zero_without_secondary_ownership(self, sohan_summary):
         secondary = sohan_summary.secondary
         assert secondary.current_balance == Decimal("0.0")
         assert secondary.sanctioned_amount == Decimal("0.0")

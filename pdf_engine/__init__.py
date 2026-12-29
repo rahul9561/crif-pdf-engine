@@ -29,12 +29,13 @@ path, it does not move anything.
 """
 
 from .generator import build_story, generate_report, render_pdf
-from .parser import CreditReport, parse_credit_report
+from .parser import CreditReport, calculate_secondary_account_summary, parse_credit_report
 
 __all__ = [
     "generate_report",
     "build_story",
     "render_pdf",
     "parse_credit_report",
+    "calculate_secondary_account_summary",
     "CreditReport",
 ]

@@ -78,6 +78,7 @@ __all__ = [
     "CreditReport",
     "CrifParser",
     "parse_credit_report",
+    "calculate_secondary_account_summary",
 ]
 
 # A raw, not-yet-normalized JSON object. Used purely for readability in
@@ -739,21 +740,31 @@ class CrifParser:
                 )
             customer_identity = replace(customer_identity, gender=override_gender)
 
+        accounts = self._parse_accounts(credit_report.get("response"))
+        account_summary = self._parse_account_summary(credit_report.get("account_summary") or {})
+        secondary = self._calculate_secondary_summary(accounts)
+        if (account_summary.secondary.number_of_accounts or 0) != secondary.number_of_accounts:
+            logger.info(
+                "Secondary account count calculated from accounts (%s) differs from "
+                "the bureau summary (%s); using the calculated summary",
+                secondary.number_of_accounts,
+                account_summary.secondary.number_of_accounts,
+            )
+        account_summary = replace(account_summary, secondary=secondary)
+
         return CreditReport(
             header=self._parse_report_header(credit_report.get("header") or {}),
             customer_identity=customer_identity,
             score=self._parse_score(credit_report.get("scores") or {}),
             score_trend=self._parse_score_trend(credit_report.get("trends") or {}),
-            account_summary=self._parse_account_summary(
-                credit_report.get("account_summary") or {}
-            ),
+            account_summary=account_summary,
             personal_info_variations=self._parse_personal_info_variations(
                 credit_report.get("personal_info_variation") or {}
             ),
             employment_details=self._parse_employment_details(
                 credit_report.get("employment_details")
             ),
-            accounts=self._parse_accounts(credit_report.get("response")),
+            accounts=accounts,
             inquiries=self._parse_inquiries(credit_report.get("inquiry_history")),
             application_info=self._parse_attribute_pairs(
                 credit_report.get("application_info") or {}
@@ -1114,6 +1125,19 @@ class CrifParser:
         return totals
 
     @staticmethod
+    def _tradeline_total_overdue(tradelines: Any) -> Decimal:
+        """
+        Sums ``OVERDUE-AMT`` over all TRADELINES, whatever their status or
+        ownership -- the same basis as CRIF's own ``TOTAL-AMT-OVERDUE``.
+        """
+        if not isinstance(tradelines, list):
+            return Decimal(0)
+        return sum(
+            (_to_amount(t.get("OVERDUE-AMT")) for t in tradelines if isinstance(t, dict)),
+            Decimal(0),
+        )
+
+    @staticmethod
     def _fill_missing_totals(
         block: RawMapping, prefix: str, totals: dict[str, Decimal]
     ) -> RawMapping:
@@ -1138,9 +1162,9 @@ class CrifParser:
         Builds a flat ``account_summary`` node from ``REPORT-DATA.ACCOUNTS-SUMMARY``.
 
         Primary totals the bureau reports as zero/missing are derived from
-        the active ``tradelines``. Secondary totals are left as reported:
-        TRADELINES carry no primary/secondary marker, so secondary
-        accounts can't be told apart.
+        the ``tradelines`` (active ones only, except total overdue). The secondary block is only relabeled
+        here: :meth:`parse` replaces it with one calculated from the
+        accounts themselves (see :meth:`_calculate_secondary_summary`).
         """
         if not isinstance(accounts_summary, dict):
             return {}
@@ -1150,7 +1174,10 @@ class CrifParser:
                     accounts_summary.get("PRIMARY-ACCOUNTS-SUMMARY"), "primary_"
                 ),
                 "primary_",
-                CrifParser._active_tradeline_totals(tradelines),
+                {
+                    **CrifParser._active_tradeline_totals(tradelines),
+                    "total_amt_overdue": CrifParser._tradeline_total_overdue(tradelines),
+                },
             ),
             "secondary_accounts_summary": CrifParser._adapt_accounts_summary_block(
                 accounts_summary.get("SECONDARY-ACCOUNTS-SUMMARY"), "secondary_"
@@ -1416,6 +1443,22 @@ class CrifParser:
         return flat
 
     @staticmethod
+    def _flatten_tradelines(node: Any) -> list[RawMapping]:
+        """
+        Returns every TRADELINE record under ``node``, which may be a flat
+        list, a single record, nested lists (e.g. one per page), or a
+        wrapper such as ``{"TRADELINE": [...]}``. A dict holding only
+        dicts/lists is a wrapper; a record always has scalar fields.
+        """
+        if isinstance(node, list):
+            return [item for child in node for item in CrifParser._flatten_tradelines(child)]
+        if not isinstance(node, dict):
+            return []
+        if all(isinstance(value, (dict, list)) for value in node.values()):
+            return CrifParser._flatten_tradelines(list(node.values()))
+        return [node]
+
+    @staticmethod
     def _adapt_accounts(tradelines: Any) -> list[RawMapping]:
         """Builds the flat ``response`` list from ``STANDARD-DATA.TRADELINES``."""
         if not isinstance(tradelines, list):
@@ -1475,7 +1518,8 @@ class CrifParser:
         report_data = b2c_report.get("REPORT-DATA") or {}
         standard_data = report_data.get("STANDARD-DATA") or {}
 
-        accounts = CrifParser._adapt_accounts(standard_data.get("TRADELINES"))
+        tradelines = CrifParser._flatten_tradelines(standard_data.get("TRADELINES"))
+        accounts = CrifParser._adapt_accounts(tradelines)
         inquiries = CrifParser._adapt_inquiries(standard_data.get("INQUIRY-HISTORY"))
         raw_scores = standard_data.get("SCORE")
         score_value = (
@@ -2031,6 +2075,98 @@ class CrifParser:
                 )
         return accounts
 
+    # -- Secondary Account Summary (calculated) ------------------------------
+
+    #: Ownership values that make an account secondary, as normalized by
+    #: ``_normalize_label``. Anything else -- Individual, Primary, blank or
+    #: unrecognized -- is never assumed to be secondary.
+    _SECONDARY_OWNERSHIP: frozenset[str] = frozenset(
+        {
+            "joint",
+            "jointaccount",
+            "guarantor",
+            "coapplicant",
+            "coborrower",
+            "secondary",
+        }
+    )
+
+    @staticmethod
+    def _normalize_label(value: str) -> str:
+        """Reduces a label to lowercase letters: ``"Un-Secured"`` -> ``"unsecured"``."""
+        return re.sub(r"[^a-z]", "", value.lower())
+
+    @staticmethod
+    def _secondary_accounts(accounts: list[LoanAccount]) -> list[LoanAccount]:
+        """
+        Returns the unique secondary accounts among ``accounts``.
+
+        An account is identified by number *and* lender: co-lending partners
+        report their own share of a loan under one shared number, and CRIF
+        counts each share. Of repeated records, the latest reported wins.
+        Accounts without a number are dropped only when wholly identical.
+        """
+        unique: dict[tuple[str, str], LoanAccount] = {}
+        unnumbered: list[LoanAccount] = []
+        for account in accounts:
+            ownership = CrifParser._normalize_label(account.ownership_ind)
+            if ownership not in CrifParser._SECONDARY_OWNERSHIP:
+                continue
+            if not account.acct_number:
+                if account not in unnumbered:
+                    unnumbered.append(account)
+                continue
+            key = (account.acct_number.upper(), " ".join(account.credit_guarantor.upper().split()))
+            kept = unique.get(key)
+            if kept is None or (account.date_reported or date.min) > (
+                kept.date_reported or date.min
+            ):
+                unique[key] = account
+        return [*unique.values(), *unnumbered]
+
+    @staticmethod
+    def _account_sanctioned_amount(account: LoanAccount) -> Decimal:
+        """
+        Returns one account's sanctioned amount: the latest reported high
+        credit, else the credit limit, else the disbursed amount -- exactly
+        one of them, never a sum. This order reproduces CRIF's own
+        ``TOTAL-*-SANCTION-AMOUNT-*`` attributes.
+        """
+        latest_high_credit = next(
+            (point.value for point in account.high_credit_history if point.value is not None), None
+        )
+        return latest_high_credit or account.credit_limit or account.disbursed_amt or Decimal(0)
+
+    @staticmethod
+    def _calculate_secondary_summary(accounts: list[LoanAccount]) -> AccountsSummary:
+        """
+        Calculates the Secondary Account Summary from individual accounts.
+
+        CRIF's own block is not used: it reports zeros even when Joint or
+        Guarantor accounts exist. Current balance and disbursed amount cover
+        active accounts only; every other column covers all secondary
+        accounts, as the report's "ONLY for ACTIVE accounts" tip states.
+        """
+        label = CrifParser._normalize_label
+        secondary = CrifParser._secondary_accounts(accounts)
+        active = [a for a in secondary if label(a.account_status) == "active"]
+        security = [label(a.security_status) for a in secondary]
+        zero = Decimal(0)
+        return AccountsSummary(
+            number_of_accounts=len(secondary),
+            active_number_of_accounts=len(active),
+            overdue_number_of_accounts=sum((a.overdue_amt or zero) > 0 for a in secondary),
+            secured_number_of_accounts=Decimal(security.count("secured")),
+            unsecured_number_of_accounts=security.count("unsecured"),
+            untagged_number_of_accounts=security.count("untagged"),
+            current_balance=sum((a.current_bal or zero for a in active), zero),
+            sanctioned_amount=sum(
+                (CrifParser._account_sanctioned_amount(a) for a in secondary), zero
+            ),
+            disbursed_amount=sum((a.disbursed_amt or zero for a in active), zero),
+            total_amt_overdue=sum((a.overdue_amt or zero for a in secondary), zero),
+        )
+
     # -- 10. Enquiry History --------------------------------------------------
 
     @staticmethod
@@ -2116,3 +2252,36 @@ def parse_credit_report(
         ValueError: See :meth:`CrifParser.parse`.
     """
     return CrifParser().parse(raw_json, manual_dob=manual_dob, manual_gender=manual_gender)
+
+
+def calculate_secondary_account_summary(
+    raw_json: RawMapping | None,
+) -> dict[str, dict[str, int | float]]:
+    """
+    Returns the calculated Secondary Account Summary as a JSON-ready dict,
+    ``{"secondary_account_summary": {...}}`` -- the same figures the PDF
+    renders.
+
+    Raises:
+        ValueError: See :meth:`CrifParser.parse`.
+    """
+    summary = parse_credit_report(raw_json).account_summary.secondary
+
+    def number(value: Decimal | int | None) -> int | float:
+        value = value or 0
+        return int(value) if value == int(value) else float(value)
+
+    return {
+        "secondary_account_summary": {
+            "number_of_accounts": number(summary.number_of_accounts),
+            "active_accounts": number(summary.active_number_of_accounts),
+            "overdue_accounts": number(summary.overdue_number_of_accounts),
+            "secured_accounts": number(summary.secured_number_of_accounts),
+            "unsecured_accounts": number(summary.unsecured_number_of_accounts),
+            "untagged_accounts": number(summary.untagged_number_of_accounts),
+            "total_current_balance": number(summary.current_balance),
+            "total_sanctioned_amount": number(summary.sanctioned_amount),
+            "total_disbursed_amount": number(summary.disbursed_amount),
+            "total_amount_overdue": number(summary.total_amt_overdue),
+        }
+    }
