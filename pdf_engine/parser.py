@@ -263,6 +263,11 @@ def _split_pipe_exact(value: Any) -> list[str]:
     return [token.strip() for token in value.split("|")]
 
 
+def _calendar_months(start: date, end: date) -> int:
+    """Returns the calendar-month difference between two dates, ignoring days."""
+    return (end.year - start.year) * 12 + end.month - start.month
+
+
 def _first_present(node: RawMapping, *keys: str) -> Any:
     """Returns the first non-empty value found in ``node`` among ``keys``, or ``None``."""
     for key in keys:
@@ -750,10 +755,21 @@ class CrifParser:
                 secondary.number_of_accounts,
                 account_summary.secondary.number_of_accounts,
             )
-        account_summary = replace(account_summary, secondary=secondary)
+        header = self._parse_report_header(credit_report.get("header") or {})
+        inquiries = self._parse_inquiries(credit_report.get("inquiry_history"))
+        account_summary = replace(
+            account_summary,
+            secondary=secondary,
+            derived_attributes=self._fill_missing_derived_attributes(
+                account_summary.derived_attributes,
+                accounts,
+                inquiries,
+                header.date_of_issue or header.date_of_request,
+            ),
+        )
 
         return CreditReport(
-            header=self._parse_report_header(credit_report.get("header") or {}),
+            header=header,
             customer_identity=customer_identity,
             score=self._parse_score(credit_report.get("scores") or {}),
             score_trend=self._parse_score_trend(credit_report.get("trends") or {}),
@@ -765,7 +781,7 @@ class CrifParser:
                 credit_report.get("employment_details")
             ),
             accounts=accounts,
-            inquiries=self._parse_inquiries(credit_report.get("inquiry_history")),
+            inquiries=inquiries,
             application_info=self._parse_attribute_pairs(
                 credit_report.get("application_info") or {}
             ),
@@ -1468,15 +1484,17 @@ class CrifParser:
         ]
 
     #: Target flat inquiry field name (as read by ``_parse_single_inquiry``
-    #: via ``_first_present``) -> source key within one raw
-    #: ``INQUIRY-HISTORY`` entry.
-    _INQUIRY_FIELD_MAP: dict[str, str] = {
-        "member_name": "LENDER-NAME",
-        "purpose": "CREDIT-INQ-PURPS-TYPE",
-        "inquiry_date": "INQUIRY-DT",
-        "account_type": "LOAN-TYPE",
-        "amount": "AMOUNT",
-        "remark": "REMARK",
+    #: via ``_first_present``) -> candidate source keys within one raw
+    #: ``INQUIRY-HISTORY`` entry. CRIF payloads use two key spellings
+    #: (``LENDER-NAME``/``INQUIRY-DT``/... and
+    #: ``MEMBER-NAME``/``INQUIRY-DATE``/...); the first non-empty one wins.
+    _INQUIRY_FIELD_MAP: dict[str, tuple[str, ...]] = {
+        "member_name": ("LENDER-NAME", "MEMBER-NAME"),
+        "purpose": ("CREDIT-INQ-PURPS-TYPE", "PURPOSE"),
+        "inquiry_date": ("INQUIRY-DT", "INQUIRY-DATE"),
+        "account_type": ("LOAN-TYPE", "ACCOUNT-TYPE"),
+        "amount": ("AMOUNT",),
+        "remark": ("REMARK",),
     }
 
     @staticmethod
@@ -1486,8 +1504,8 @@ class CrifParser:
             return []
         return [
             {
-                target_key: item.get(source_key)
-                for target_key, source_key in CrifParser._INQUIRY_FIELD_MAP.items()
+                target_key: _first_present(item, *source_keys)
+                for target_key, source_keys in CrifParser._INQUIRY_FIELD_MAP.items()
             }
             for item in inquiry_history
             if isinstance(item, dict)
@@ -1669,6 +1687,105 @@ class CrifParser:
             total_secured_outstanding=_to_decimal(node.get("total_secured_outstanding")),
             total_unsecured_outstanding=_to_decimal(node.get("total_unsecured_outstanding")),
         )
+
+    @staticmethod
+    def _is_newly_delinquent(account: LoanAccount, as_of: date) -> bool:
+        """
+        True if the account went from not overdue to overdue (days past
+        due > 0) in the report month or the five months before it.
+        """
+        previously_overdue = False
+        for entry in sorted(account.payment_history, key=lambda e: (e.year, e.month)):
+            overdue = entry.days_past_due.isdigit() and int(entry.days_past_due) > 0
+            months_ago = _calendar_months(date(entry.year, entry.month, 1), as_of)
+            if overdue and not previously_overdue and 0 <= months_ago < 6:
+                return True
+            previously_overdue = overdue
+        return False
+
+    @staticmethod
+    def _fill_missing_derived_attributes(
+        reported: DerivedAttributes,
+        accounts: list[LoanAccount],
+        inquiries: list[InquiryRecord],
+        as_of: date | None,
+    ) -> DerivedAttributes:
+        """
+        Calculates the "Perform Attributes" the bureau did not report.
+        Values the bureau did report are always kept.
+
+        CRIF does not publish these formulas; they were inferred from
+        sample payloads that carry ``PERFORM-ATTRIBUTES`` and reproduce
+        every value in them:
+
+        * An account's age is the calendar months from disbursal to its
+          closed date, or to its last reported date while open. History
+          length is the oldest age; the average is rounded down.
+        * "Un-Tagged" balances count as unsecured.
+
+        Attributes relative to the report date stay ``None`` when
+        ``as_of`` is unknown.
+        """
+        calculated: dict[str, Any] = {}
+
+        ages = [
+            _calendar_months(account.disbursed_dt, end)
+            for account in accounts
+            if account.disbursed_dt and (end := account.closed_date or account.date_reported)
+        ]
+        if ages or not accounts:
+            length = max(ages, default=0)
+            average = sum(ages) // len(ages) if ages else 0
+            # Year and month are two halves of one value: never mix a
+            # reported half with a calculated one.
+            if (
+                reported.length_of_credit_history_year is None
+                and reported.length_of_credit_history_month is None
+            ):
+                calculated["length_of_credit_history_year"] = length // 12
+                calculated["length_of_credit_history_month"] = length % 12
+            if (
+                reported.average_account_age_year is None
+                and reported.average_account_age_month is None
+            ):
+                calculated["average_account_age_year"] = average // 12
+                calculated["average_account_age_month"] = average % 12
+
+        if as_of is not None:
+
+            def in_last_six_months(value: date | None) -> bool:
+                if value is None or value > as_of:
+                    return False
+                full_months = _calendar_months(value, as_of) - (as_of.day < value.day)
+                return full_months < 6
+
+            calculated["inquiries_in_last_six_months"] = sum(
+                in_last_six_months(inquiry.date_of_inquiry) for inquiry in inquiries
+            )
+            calculated["new_accounts_in_last_six_months"] = sum(
+                in_last_six_months(account.disbursed_dt) for account in accounts
+            )
+            calculated["new_delinq_account_in_last_six_months"] = sum(
+                CrifParser._is_newly_delinquent(account, as_of) for account in accounts
+            )
+
+        secured = unsecured = Decimal(0)
+        for account in accounts:
+            if account.account_status.lower() != "active":
+                continue
+            if account.security_status.lower() == "secured":
+                secured += account.current_bal or Decimal(0)
+            else:
+                unsecured += account.current_bal or Decimal(0)
+        calculated["total_secured_outstanding"] = secured
+        calculated["total_unsecured_outstanding"] = unsecured
+
+        missing = {
+            name: value for name, value in calculated.items() if getattr(reported, name) is None
+        }
+        if missing:
+            logger.info("Calculated perform attributes missing from the payload: %s", missing)
+        return replace(reported, **missing)
 
     @staticmethod
     def _parse_accounts_summary_block(node: RawMapping, prefix: str) -> AccountsSummary:

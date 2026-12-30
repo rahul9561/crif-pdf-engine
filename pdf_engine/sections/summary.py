@@ -120,39 +120,39 @@ def _render_perform_attributes(story: list, attributes: DerivedAttributes) -> No
         [
             (
                 "Inquiries In Last Six Months:",
-                h.safe_text(attributes.inquiries_in_last_six_months, default="0"),
+                h.safe_text(attributes.inquiries_in_last_six_months, default="-"),
             ),
             (
                 "Length Of Credit History (Years):",
-                h.safe_text(attributes.length_of_credit_history_year, default="0"),
+                h.safe_text(attributes.length_of_credit_history_year, default="-"),
             ),
             (
                 "Length Of Credit History (Months):",
-                h.safe_text(attributes.length_of_credit_history_month, default="0"),
+                h.safe_text(attributes.length_of_credit_history_month, default="-"),
             ),
             (
                 "Average Account Age (Years):",
-                h.safe_text(attributes.average_account_age_year, default="0"),
+                h.safe_text(attributes.average_account_age_year, default="-"),
             ),
             (
                 "Average Account Age (Months):",
-                h.safe_text(attributes.average_account_age_month, default="0"),
+                h.safe_text(attributes.average_account_age_month, default="-"),
             ),
             (
                 "New Accounts In Last Six Months:",
-                h.safe_text(attributes.new_accounts_in_last_six_months, default="0"),
+                h.safe_text(attributes.new_accounts_in_last_six_months, default="-"),
             ),
             (
                 "New Delinquent Accounts In Last Six Months:",
-                h.safe_text(attributes.new_delinq_account_in_last_six_months, default="0"),
+                h.safe_text(attributes.new_delinq_account_in_last_six_months, default="-"),
             ),
             (
                 "Total Secured Outstanding:",
-                h.safe_decimal(attributes.total_secured_outstanding, default="0"),
+                h.safe_decimal(attributes.total_secured_outstanding, default="-"),
             ),
             (
                 "Total Unsecured Outstanding:",
-                h.safe_decimal(attributes.total_unsecured_outstanding, default="0"),
+                h.safe_decimal(attributes.total_unsecured_outstanding, default="-"),
             ),
         ],
         columns=2,

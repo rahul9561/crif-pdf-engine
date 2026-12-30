@@ -243,6 +243,21 @@ class TestParseMalformedInput:
         parser = CrifParser()
         assert parser._parse_inquiries({"history": "not-a-list"}) == []
 
+    @pytest.mark.parametrize(
+        ("name_key", "purpose_key", "date_key"),
+        [
+            ("LENDER-NAME", "CREDIT-INQ-PURPS-TYPE", "INQUIRY-DT"),
+            ("MEMBER-NAME", "PURPOSE", "INQUIRY-DATE"),
+        ],
+    )
+    def test_b2c_inquiry_key_spellings(self, name_key, purpose_key, date_key):
+        raw = [{name_key: "SATIN", purpose_key: "OTHER", date_key: "05-12-2026", "AMOUNT": "60,000"}]
+        (record,) = CrifParser._parse_inquiries(CrifParser._adapt_inquiries(raw))
+        assert record.credit_grantor == "SATIN"
+        assert record.inquiry_type == "OTHER"
+        assert record.date_of_inquiry == date(2026, 12, 5)
+        assert record.amount == 60000
+
     def test_single_inquiry_uses_key_aliases(self):
         parser = CrifParser()
         record = parser._parse_single_inquiry(
